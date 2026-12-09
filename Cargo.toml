@@ -1,0 +1,3 @@
+[workspace]
+members = ["crates/compio-zbus", "crates/yaki"]
+resolver = "3"

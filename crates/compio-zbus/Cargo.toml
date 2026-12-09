@@ -1,0 +1,12 @@
+[package]
+name = "compio-zbus"
+version = "0.1.0"
+edition = "2024"
+description = "A Linux zbus runtime for Compio"
+
+[dependencies]
+compio = { version = "0.19", features = ["dispatcher", "net", "time", "polling"] }
+futures-channel = "0.3"
+futures-util = "0.3"
+rustix = { version = "1", features = ["net"] }
+zbus = { version = "6.6", default-features = false, features = ["comms"] }
