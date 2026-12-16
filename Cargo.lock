@@ -228,6 +228,7 @@ dependencies = [
  "futures-channel",
  "futures-util",
  "rustix",
+ "smallvec",
  "zbus",
 ]
 
