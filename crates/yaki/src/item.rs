@@ -15,7 +15,36 @@ type Pixmaps = Vec<(i32, i32, Vec<u8>)>;
 pub(crate) struct Item {
     sender: UnboundedSender<Action>,
     tooltip: String,
-    token: Option<(UniqueName<'static>, Instant, String)>,
+    tokens: Tokens,
+}
+
+// Different panels can interleave their token and activation messages.
+#[derive(Default)]
+struct Tokens(Vec<(UniqueName<'static>, Instant, String)>);
+
+impl Tokens {
+    fn provide(&mut self, host: &UniqueName<'_>, token: String, now: Instant) {
+        self.take(host, now);
+        if !token.is_empty() {
+            let expires = now + Duration::from_millis(100);
+            self.0.push((host.to_owned(), expires, token));
+        }
+    }
+
+    fn take(&mut self, host: &UniqueName<'_>, now: Instant) -> Option<String> {
+        let mut token = None;
+        self.0.retain_mut(|(owner, expires, value)| {
+            if *expires < now {
+                return false;
+            }
+            if *owner != *host {
+                return true;
+            }
+            token = Some(std::mem::take(value));
+            false
+        });
+        token
+    }
 }
 
 impl Item {
@@ -23,7 +52,7 @@ impl Item {
         Self {
             sender,
             tooltip,
-            token: None,
+            tokens: Tokens::default(),
         }
     }
 
@@ -40,12 +69,12 @@ impl Item {
         Ok(())
     }
 
+    fn take_token(&mut self, header: &Header<'_>) -> Option<String> {
+        self.tokens.take(header.sender()?, Instant::now())
+    }
+
     fn show(&mut self, header: &Header<'_>) -> fdo::Result<()> {
-        // The token belongs to one interaction from this host, never a later click.
-        let token = self.token.take().and_then(|(host, received, token)| {
-            (Some(&host) == header.sender() && received.elapsed() <= Duration::from_millis(100))
-                .then_some(token)
-        });
+        let token = self.take_token(header);
         self.sender
             .unbounded_send(Action::Show(token))
             .map_err(|_| {
@@ -138,10 +167,9 @@ impl Item {
     }
 
     fn provide_xdg_activation_token(&mut self, token: String, #[zbus(header)] header: Header<'_>) {
-        self.token = header
-            .sender()
-            .filter(|_| !token.is_empty())
-            .map(|host| (host.to_owned(), Instant::now(), token));
+        if let Some(host) = header.sender() {
+            self.tokens.provide(host, token, Instant::now());
+        }
     }
 
     fn activate(
@@ -162,18 +190,55 @@ impl Item {
         self.show(&header)
     }
 
-    fn context_menu(&mut self, _x: i32, _y: i32) -> fdo::Result<()> {
-        self.token = None;
+    fn context_menu(
+        &mut self,
+        _x: i32,
+        _y: i32,
+        #[zbus(header)] header: Header<'_>,
+    ) -> fdo::Result<()> {
+        self.take_token(&header);
         Err(fdo::Error::NotSupported(
             "Use the exported menu at /MenuBar".into(),
         ))
     }
 
-    fn scroll(&mut self, _delta: i32, _orientation: &str) -> fdo::Result<()> {
-        self.token = None;
+    fn scroll(
+        &mut self,
+        _delta: i32,
+        _orientation: &str,
+        #[zbus(header)] header: Header<'_>,
+    ) -> fdo::Result<()> {
+        self.take_token(&header);
         Err(fdo::Error::NotSupported("Yaki has no scroll action".into()))
     }
 
     #[zbus(signal)]
     async fn new_tool_tip(emitter: &SignalEmitter<'_>) -> zbus::Result<()>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interleaved_hosts_consume_only_their_own_tokens() {
+        let first = UniqueName::try_from(":1.1").unwrap();
+        let second = UniqueName::try_from(":1.2").unwrap();
+        let now = Instant::now();
+        let mut tokens = Tokens::default();
+        tokens.provide(&first, "one".into(), now);
+        tokens.provide(&second, "two".into(), now);
+
+        assert_eq!(tokens.take(&first, now).as_deref(), Some("one"));
+        assert_eq!(tokens.take(&first, now), None);
+
+        tokens.provide(&first, "again".into(), now);
+        tokens.provide(&first, String::new(), now);
+        assert_eq!(tokens.take(&first, now), None);
+        assert_eq!(tokens.take(&second, now).as_deref(), Some("two"));
+
+        tokens.provide(&second, "expired".into(), now);
+        let later = now + Duration::from_millis(101);
+        assert_eq!(tokens.take(&second, later), None);
+    }
 }
