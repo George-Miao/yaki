@@ -4,7 +4,10 @@ use std::num::NonZeroUsize;
 
 use compio_zbus::{CompioRuntime, RuntimeOwner};
 use futures_channel::mpsc::{self, UnboundedReceiver};
-use futures_util::StreamExt;
+use futures_util::{
+    StreamExt,
+    future::{Either, ready, select},
+};
 use snafu::{ResultExt, Snafu};
 use zbus::{
     Connection,
@@ -65,37 +68,41 @@ impl Tray {
         let dbus = DBusProxy::new(&connection).await.context(BusSnafu)?;
         let name = BusName::try_from(WATCHER).expect("valid watcher bus name");
         let initial = match dbus.get_name_owner(name).await {
-            Ok(owner) => Some(owner.to_string()),
+            Ok(owner) => Some(owner.into_inner()),
             Err(zbus::fdo::Error::NameHasNoOwner(_)) => None,
             Err(e) => return Err(Error::Bus { source: e.into() }),
         };
         let conn = connection.clone();
         runtime
             .spawn("tray watcher", async move {
-                let mut last = None;
-                let mut owner = initial;
-                loop {
-                    if owner != last {
-                        if let Some(dest) = &owner {
-                            if let Err(error) = conn
-                                .call_method(
-                                    Some(dest.as_str()),
-                                    WATCHER_PATH,
-                                    Some(WATCHER),
-                                    "RegisterStatusNotifierItem",
-                                    &ITEM_PATH,
-                                )
-                                .await
-                            {
+                let mut next = Some(initial);
+                while let Some(owner) = next {
+                    // A queued signal can repeat the initial snapshot.
+                    let mut distinct = changes.by_ref().filter(|new| ready(new != &owner));
+                    let changed = distinct.next();
+                    let Some(dest) = &owner else {
+                        next = changed.await;
+                        continue;
+                    };
+
+                    let register = conn.call_method(
+                        Some(dest.as_ref()),
+                        WATCHER_PATH,
+                        Some(WATCHER),
+                        "RegisterStatusNotifierItem",
+                        &ITEM_PATH,
+                    );
+                    futures_util::pin_mut!(register);
+                    // A watcher can give up its name without ever replying.
+                    next = match select(register, changed).await {
+                        Either::Left((reply, changed)) => {
+                            if let Err(error) = reply {
                                 eprintln!("Cannot register the tray item: {error}");
                             }
+                            changed.await
                         }
-                        last = owner;
-                    }
-                    let Some(next) = changes.next().await else {
-                        break;
+                        Either::Right((new, _)) => new,
                     };
-                    owner = next.map(|name| name.to_string());
                 }
             })
             .detach();

@@ -1,29 +1,47 @@
 use std::{num::NonZeroUsize, process::Command, time::Duration};
 
 use compio_zbus::CompioRuntime;
-use futures_channel::mpsc;
+use futures_channel::{mpsc, oneshot};
 use futures_util::StreamExt;
 use yaki::tray::{Action, Tray};
-use zbus::{Connection, Proxy, Variant, message::Header};
+use zbus::{
+    Connection, Proxy, Variant,
+    message::{Flags, Header},
+};
 
 const WATCHER: &str = "org.kde.StatusNotifierWatcher";
-struct Watcher(mpsc::UnboundedSender<String>);
+
+struct Watcher {
+    registered: mpsc::UnboundedSender<String>,
+    reply: Option<oneshot::Receiver<()>>,
+}
 
 #[zbus::interface(name = "org.kde.StatusNotifierWatcher")]
 impl Watcher {
-    fn register_status_notifier_item(&self, path: &str, #[zbus(header)] header: Header<'_>) {
+    async fn register_status_notifier_item(
+        &mut self,
+        path: &str,
+        #[zbus(header)] header: Header<'_>,
+    ) {
         assert_eq!(path, "/StatusNotifierItem");
-        self.0
+        assert!(!header.primary().flags().contains(Flags::NO_REPLY_EXPECTED));
+        self.registered
             .unbounded_send(header.sender().unwrap().to_string())
             .unwrap();
+        if let Some(reply) = self.reply.take() {
+            reply.await.unwrap();
+        }
     }
 }
 
-async fn host(runtime: CompioRuntime) -> (Connection, mpsc::UnboundedReceiver<String>) {
-    let (tx, rx) = mpsc::unbounded();
+async fn host(
+    runtime: CompioRuntime,
+    reply: Option<oneshot::Receiver<()>>,
+) -> (Connection, mpsc::UnboundedReceiver<String>) {
+    let (registered, rx) = mpsc::unbounded();
     let conn = zbus::connection::Builder::session()
         .runtime(runtime)
-        .serve_at("/StatusNotifierWatcher", Watcher(tx))
+        .serve_at("/StatusNotifierWatcher", Watcher { registered, reply })
         .name(WATCHER)
         .build()
         .await
@@ -34,11 +52,19 @@ async fn host(runtime: CompioRuntime) -> (Connection, mpsc::UnboundedReceiver<St
 async fn exercise() {
     let (runtime, _owner) = CompioRuntime::new(NonZeroUsize::MIN).unwrap();
     let (tray, mut actions) = Tray::connect("On battery".into()).await.unwrap();
-    let (first, mut registered) = host(runtime.clone()).await;
+    let (first, mut registered) = host(runtime.clone(), None).await;
     let service = registered.next().await.unwrap();
     first.close().await.unwrap();
-    let (second, mut registered) = host(runtime).await;
+
+    // Losing the name does not disconnect this watcher or finish its pending call.
+    let (reply, wait) = oneshot::channel();
+    let (outgoing, mut registered) = host(runtime.clone(), Some(wait)).await;
     assert_eq!(registered.next().await.unwrap(), service);
+    assert!(outgoing.release_name(WATCHER).await.unwrap());
+    let (second, mut registered) = host(runtime, None).await;
+    assert_eq!(registered.next().await.unwrap(), service);
+    reply.send(()).unwrap();
+
     let item = Proxy::new(
         &second,
         service.as_str(),
