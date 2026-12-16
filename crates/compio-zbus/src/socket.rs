@@ -21,6 +21,7 @@ use rustix::{
     io::{Errno, ioctl_fionbio},
     net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType, connect, socket_with},
 };
+use smallvec::SmallVec;
 use zbus::runtime::{Interest, IoSource, traits::PollIo};
 
 use crate::task::{self, Task};
@@ -110,7 +111,7 @@ impl Wait {
 }
 
 #[derive(Default)]
-struct Callers(Mutex<Vec<Waker>>);
+struct Callers(Mutex<SmallVec<[Waker; 2]>>);
 
 impl Callers {
     fn register(&self, waker: &Waker) {

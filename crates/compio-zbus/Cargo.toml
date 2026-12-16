@@ -9,4 +9,5 @@ compio = { version = "0.19", features = ["dispatcher", "net", "time", "polling"]
 futures-channel = "0.3"
 futures-util = "0.3"
 rustix = { version = "1", features = ["net"] }
+smallvec = "1"
 zbus = { version = "6.6", default-features = false, features = ["comms"] }
