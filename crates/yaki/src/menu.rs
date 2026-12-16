@@ -59,7 +59,11 @@ fn property(id: i32, name: &str) -> Option<Variant<'static>> {
 fn properties(id: i32, names: &[&str]) -> Properties {
     ["children-display", "label", "enabled", "visible", "type"]
         .into_iter()
-        .filter(|name| names.is_empty() || names.contains(name))
+        .filter(|name| match names {
+            // DBusMenu clients supply the standard type and both true flags.
+            [] => !matches!(*name, "enabled" | "visible" | "type"),
+            names => names.contains(name),
+        })
         .filter_map(|name| property(id, name).map(|value| (name, value)))
         .collect()
 }
